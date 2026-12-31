@@ -26,8 +26,9 @@ def run_download_worker(session: Session, config: Config, worker_id: str) -> int
     spool = Path(config.spool_dir)
     spool.mkdir(parents=True, exist_ok=True)
     completed = 0
+    limit = config.max_downloads_per_cycle
 
-    while True:
+    while completed < limit:
         job = _claim_next_job(session, worker_id)
         if job is None:
             break

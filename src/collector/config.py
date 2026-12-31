@@ -25,6 +25,11 @@ class Config:
     max_file_size_gb: float = field(
         default_factory=lambda: float(os.environ.get("MAX_FILE_SIZE_GB", "1.0"))
     )
+    max_downloads_per_cycle: int = field(
+        default_factory=lambda: int(
+            os.environ.get("MAX_DOWNLOADS_PER_CYCLE", "10")
+        )
+    )
     instruments: list[str] = field(
         default_factory=lambda: os.environ.get("INSTRUMENTS", "WFI").split(",")
     )
