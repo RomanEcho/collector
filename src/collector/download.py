@@ -5,11 +5,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-from astroquery.mast import MastMissions
 
 from collector.db import Job, Observation
 
@@ -19,6 +18,11 @@ if TYPE_CHECKING:
     from collector.config import Config
 
 log = logging.getLogger("collector.download")
+
+MAST_DOWNLOAD_URL = (
+    "https://mast.stsci.edu/api/v0.1/Download/file/"
+    "?uri=mast:ROMAN/product/{filename}"
+)
 
 
 def run_download_worker(session: Session, config: Config, worker_id: str) -> int:
@@ -83,44 +87,31 @@ def _execute_download(
     obs_dir = spool / obs_id
     obs_dir.mkdir(parents=True, exist_ok=True)
 
-    missions = MastMissions(mission="roman")
-    try:
-        products = missions.get_product_list(obs_id)
-    except (KeyError, ValueError) as e:
-        raise ValueError(
-            f"Cannot list products for {obs_id} (astroquery issue): {e}"
-        ) from e
-
-    cal_products = [
-        row for row in products if str(row.get("filename", "")).endswith("_cal.asdf")
-    ]
-    if not cal_products:
-        raise ValueError(f"No _cal.asdf product found for {obs_id}")
-
-    cal_row = cal_products[0]
-    filename = str(cal_row["filename"])
+    filename = f"{obs_id}_cal.asdf"
     dest = obs_dir / filename
+    url = MAST_DOWNLOAD_URL.format(filename=filename)
 
     log.info("Downloading %s → %s", filename, dest)
     t0 = time.time()
 
-    missions.download_products(cal_products, download_dir=str(obs_dir), flat=True)
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        with open(dest, "wb") as fh:
+            sha = hashlib.sha256()
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                sha.update(chunk)
 
-    if not dest.exists():
-        downloaded = list(obs_dir.glob("*_cal.asdf"))
-        if downloaded:
-            dest = downloaded[0]
-        else:
-            raise FileNotFoundError(f"Download produced no _cal.asdf file in {obs_dir}")
-
+    checksum = sha.hexdigest()
     dt = time.time() - t0
     size = dest.stat().st_size
 
-    with open(dest, "rb") as fh:
-        sha = hashlib.sha256()
-        while chunk := fh.read(1024 * 1024):
-            sha.update(chunk)
-    checksum = sha.hexdigest()
+    if size < 1024:
+        dest.unlink(missing_ok=True)
+        raise ValueError(f"Downloaded file too small ({size} bytes), likely an error page")
 
     speed_mbps = (size / 1024 / 1024) / dt if dt > 0 else 0
     log.info(
@@ -159,9 +150,8 @@ def _fail_job(session: Session, job: Job) -> None:
 
     err = traceback.format_exc()[-500:]
     job.error_message = err
-    is_permanent = "astroquery issue" in err or "Cannot list products" in err
 
-    if job.attempts >= job.max_attempts or is_permanent:
+    if job.attempts >= job.max_attempts:
         job.status = "failed"
         log.error("Job %d permanently failed after %d attempts", job.id, job.attempts)
         if job.observation_id:
