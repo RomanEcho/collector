@@ -27,42 +27,46 @@ def discover_observations(
     missions = MastMissions(mission="roman")
     new_count = 0
 
-    for calib_level in config.calib_levels:
+    for product_level in config.calib_levels:
         log.info(
-            "Querying MAST: instrument=%s, calib_level=%d",
+            "Querying MAST: instrument=%s, productLevel=%s",
             config.instruments,
-            calib_level,
+            product_level,
         )
         try:
             results = missions.query_criteria(
                 instrument_name=config.instruments,
-                calib_level=calib_level,
+                productLevel=str(product_level),
                 select_cols=[
-                    "filename",
+                    "fileSetName",
                     "instrument_name",
-                    "filter",
-                    "calib_level",
-                    "file_size",
-                    "s_ra",
-                    "s_dec",
-                    "target_name",
-                    "uri",
+                    "optical_element",
+                    "productLevel",
+                    "exposure_time",
+                    "ra",
+                    "dec",
+                    "target_ra",
+                    "target_dec",
+                    "program_title",
+                    "calibration_software_version",
                 ],
             )
         except Exception:
-            log.exception("MAST query failed for calib_level=%d", calib_level)
+            log.exception("MAST query failed for productLevel=%s", product_level)
             continue
 
         log.info(
-            "MAST returned %d products for calib_level=%d", len(results), calib_level
+            "MAST returned %d products for productLevel=%s",
+            len(results),
+            product_level,
         )
 
         for row in results:
-            filename = str(row.get("filename", ""))
-            if not filename:
+            fileset = str(row.get("fileSetName", ""))
+            if not fileset:
                 continue
 
-            obs_id = filename.rsplit(".", 1)[0]
+            obs_id = fileset
 
             existing = (
                 session.query(Observation).filter(Observation.obs_id == obs_id).first()
@@ -72,13 +76,14 @@ def discover_observations(
 
             obs = Observation(
                 obs_id=obs_id,
-                filter=str(row.get("filter", "")),
-                target_name=str(row.get("target_name", "")),
-                ra_center=_safe_float(row.get("s_ra")),
-                dec_center=_safe_float(row.get("s_dec")),
-                calib_level=calib_level,
-                file_size_bytes=_safe_int(row.get("file_size")),
-                mast_uri=str(row.get("uri", "")),
+                filter=str(row.get("optical_element", "")),
+                target_name=str(row.get("program_title", "")),
+                ra_center=_safe_float(row.get("ra")),
+                dec_center=_safe_float(row.get("dec")),
+                calib_level=_safe_int(row.get("productLevel")),
+                cal_software_version=str(
+                    row.get("calibration_software_version", "")
+                ),
                 status="discovered",
             )
             session.add(obs)
@@ -89,7 +94,7 @@ def discover_observations(
                 job_type="download",
                 status="queued",
                 priority=0,
-                parameters={"obs_id": obs_id, "uri": obs.mast_uri or ""},
+                parameters={"obs_id": obs_id},
             )
             session.add(job)
             new_count += 1

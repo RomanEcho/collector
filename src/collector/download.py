@@ -1,4 +1,4 @@
-"""Download Roman data products from MAST/S3."""
+"""Download Roman data products from MAST."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import httpx
+from astroquery.mast import MastMissions
 
 from collector.db import Job, Observation
 
@@ -19,8 +19,6 @@ if TYPE_CHECKING:
     from collector.config import Config
 
 log = logging.getLogger("collector.download")
-
-MAST_DOWNLOAD_BASE = "https://mast.stsci.edu/api/v0.1/Download/file"
 
 
 def run_download_worker(session: Session, config: Config, worker_id: str) -> int:
@@ -46,7 +44,7 @@ def run_download_worker(session: Session, config: Config, worker_id: str) -> int
 
 
 def _claim_next_job(session: Session, worker_id: str) -> Job | None:
-    """Atomically claim the next queued download job via SELECT FOR UPDATE SKIP LOCKED."""
+    """Atomically claim the next queued download job."""
     result = session.execute(
         Job.__table__.select()
         .where(Job.job_type == "download")
@@ -71,10 +69,11 @@ def _claim_next_job(session: Session, worker_id: str) -> Job | None:
     return job
 
 
-def _execute_download(session: Session, job: Job, config: Config, spool: Path) -> None:
+def _execute_download(
+    session: Session, job: Job, config: Config, spool: Path
+) -> None:
     params = job.parameters or {}
     obs_id = params.get("obs_id", "")
-    uri = params.get("uri", "")
 
     obs = session.query(Observation).filter(Observation.obs_id == obs_id).first()
     if obs is None:
@@ -83,37 +82,48 @@ def _execute_download(session: Session, job: Job, config: Config, spool: Path) -
     obs_dir = spool / obs_id
     obs_dir.mkdir(parents=True, exist_ok=True)
 
-    if uri.startswith("mast:"):
-        url = f"{MAST_DOWNLOAD_BASE}?uri={uri}"
-    else:
-        url = uri
+    missions = MastMissions(mission="roman")
+    products = missions.get_product_list(obs_id)
 
-    filename = obs_id + "_cal.asdf"
+    cal_products = [
+        row for row in products if str(row["filename"]).endswith("_cal.asdf")
+    ]
+    if not cal_products:
+        raise ValueError(f"No _cal.asdf product found for {obs_id}")
+
+    cal_row = cal_products[0]
+    filename = str(cal_row["filename"])
     dest = obs_dir / filename
 
-    log.info("Downloading %s → %s", obs_id, dest)
+    log.info("Downloading %s → %s", filename, dest)
     t0 = time.time()
 
-    with httpx.stream("GET", url, timeout=300.0, follow_redirects=True) as resp:
-        resp.raise_for_status()
-        sha = hashlib.sha256()
-        size = 0
-        with open(dest, "wb") as f:
-            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                f.write(chunk)
-                sha.update(chunk)
-                size += len(chunk)
+    missions.download_products(cal_products, download_dir=str(obs_dir), flat=True)
+
+    if not dest.exists():
+        downloaded = list(obs_dir.glob("*_cal.asdf"))
+        if downloaded:
+            dest = downloaded[0]
+        else:
+            raise FileNotFoundError(f"Download produced no _cal.asdf file in {obs_dir}")
 
     dt = time.time() - t0
-    speed_mbps = (size / 1024 / 1024) / dt if dt > 0 else 0
+    size = dest.stat().st_size
 
+    with open(dest, "rb") as fh:
+        sha = hashlib.sha256()
+        while chunk := fh.read(1024 * 1024):
+            sha.update(chunk)
+    checksum = sha.hexdigest()
+
+    speed_mbps = (size / 1024 / 1024) / dt if dt > 0 else 0
     log.info(
         "Downloaded %s: %.1f MB in %.1fs (%.1f MB/s), sha256=%s",
         obs_id,
         size / 1024 / 1024,
         dt,
         speed_mbps,
-        sha.hexdigest()[:16],
+        checksum[:16],
     )
 
     obs.status = "downloaded"
@@ -131,7 +141,7 @@ def _execute_download(session: Session, job: Job, config: Config, spool: Path) -
         parameters={
             "obs_id": obs_id,
             "file_path": str(dest),
-            "sha256": sha.hexdigest(),
+            "sha256": checksum,
         },
     )
     session.add(process_job)
