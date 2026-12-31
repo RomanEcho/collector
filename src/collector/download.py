@@ -84,10 +84,15 @@ def _execute_download(
     obs_dir.mkdir(parents=True, exist_ok=True)
 
     missions = MastMissions(mission="roman")
-    products = missions.get_product_list(obs_id)
+    try:
+        products = missions.get_product_list(obs_id)
+    except (KeyError, ValueError) as e:
+        raise ValueError(
+            f"Cannot list products for {obs_id} (astroquery issue): {e}"
+        ) from e
 
     cal_products = [
-        row for row in products if str(row["filename"]).endswith("_cal.asdf")
+        row for row in products if str(row.get("filename", "")).endswith("_cal.asdf")
     ]
     if not cal_products:
         raise ValueError(f"No _cal.asdf product found for {obs_id}")
@@ -152,10 +157,17 @@ def _execute_download(
 def _fail_job(session: Session, job: Job) -> None:
     import traceback
 
-    job.error_message = traceback.format_exc()[-500:]
-    if job.attempts >= job.max_attempts:
+    err = traceback.format_exc()[-500:]
+    job.error_message = err
+    is_permanent = "astroquery issue" in err or "Cannot list products" in err
+
+    if job.attempts >= job.max_attempts or is_permanent:
         job.status = "failed"
         log.error("Job %d permanently failed after %d attempts", job.id, job.attempts)
+        if job.observation_id:
+            obs = session.get(Observation, job.observation_id)
+            if obs and obs.status == "discovered":
+                obs.status = "skipped"
     else:
         job.status = "queued"
         log.warning(
