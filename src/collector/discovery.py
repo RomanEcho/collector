@@ -74,13 +74,16 @@ def discover_observations(
             if existing:
                 continue
 
+            pl = row.get("productLevel", "")
+            calib = _safe_int(str(pl).strip()) if pl else product_level
+
             obs = Observation(
                 obs_id=obs_id,
-                filter=str(row.get("optical_element", "")),
-                target_name=str(row.get("program_title", "")),
+                filter=str(row.get("optical_element", "")) or None,
+                target_name=str(row.get("program_title", "")) or None,
                 ra_center=_safe_float(row.get("ra")),
                 dec_center=_safe_float(row.get("dec")),
-                calib_level=_safe_int(row.get("productLevel")),
+                calib_level=calib,
                 cal_software_version=str(
                     row.get("calibration_software_version", "")
                 ),
